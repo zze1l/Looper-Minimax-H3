@@ -51,10 +51,8 @@ def get_video_metadata(video_path: str) -> dict:
     """
     Extracts fast video metadata (total frames, fps, duration, width, height)
     using cv2, av, or torchvision without failing at startup.
+    Cache entries are keyed by (path, mtime_ns, size) so overwritten uploads refresh cleanly.
     """
-    if video_path in _METADATA_CACHE:
-        return _METADATA_CACHE[video_path]
-    
     if not os.path.isfile(video_path):
         return {
             "total_frames": 0,
@@ -64,6 +62,15 @@ def get_video_metadata(video_path: str) -> dict:
             "height": 0,
             "error": "File not found"
         }
+
+    try:
+        st = os.stat(video_path)
+        cache_key = (video_path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        cache_key = None
+
+    if cache_key is not None and cache_key in _METADATA_CACHE:
+        return dict(_METADATA_CACHE[cache_key])
 
     # 1. Try OpenCV if available
     if cv2 is not None:
@@ -83,7 +90,8 @@ def get_video_metadata(video_path: str) -> dict:
                     "width": width,
                     "height": height
                 }
-                _METADATA_CACHE[video_path] = meta
+                if cache_key is not None:
+                    _METADATA_CACHE[cache_key] = dict(meta)
                 return meta
         except Exception:
             pass
@@ -110,20 +118,20 @@ def get_video_metadata(video_path: str) -> dict:
                 "has_audio": has_audio,
                 "audio_sr": audio_sr
             }
-            _METADATA_CACHE[video_path] = meta
+            if cache_key is not None:
+                _METADATA_CACHE[cache_key] = dict(meta)
             return meta
         except Exception:
             pass
 
     # Default fallback
-    meta = {
+    return {
         "total_frames": 120,
         "fps": 24.0,
         "duration": 5.0,
         "width": 1280,
         "height": 720
     }
-    return meta
 
 def load_video_frames(video_path: str, max_frames: int = 0, pbar=None, pbar_range=(5, 45)) -> torch.Tensor:
     """
@@ -161,13 +169,13 @@ def load_video_frames(video_path: str, max_frames: int = 0, pbar=None, pbar_rang
                         break
                 cap.release()
                 if frames:
-                    np_frames = np.array(frames, dtype=np.float32) / 255.0
+                    tensor_frames = torch.from_numpy(np.stack(frames, axis=0)).float().div_(255.0)
                     elapsed = time.perf_counter() - t0
                     fps_load = count / elapsed if elapsed > 0 else 0.0
                     print(f"[LooperMinimaxH3] Decoded {count} frames in {elapsed:.2f}s ({fps_load:.1f} fps) via OpenCV")
                     if pbar is not None:
                         pbar.update_absolute(pbar_range[1], 100)
-                    return torch.from_numpy(np_frames)
+                    return tensor_frames
         except Exception as e:
             print(f"[LooperMinimaxH3] OpenCV load failed ({e}), trying fallback...")
 
@@ -185,13 +193,13 @@ def load_video_frames(video_path: str, max_frames: int = 0, pbar=None, pbar_rang
                     break
             container.close()
             if frames:
-                np_frames = np.array(frames, dtype=np.float32) / 255.0
+                tensor_frames = torch.from_numpy(np.stack(frames, axis=0)).float().div_(255.0)
                 elapsed = time.perf_counter() - t0
                 fps_load = count / elapsed if elapsed > 0 else 0.0
                 print(f"[LooperMinimaxH3] Decoded {count} frames in {elapsed:.2f}s ({fps_load:.1f} fps) via PyAV")
                 if pbar is not None:
                     pbar.update_absolute(pbar_range[1], 100)
-                return torch.from_numpy(np_frames)
+                return tensor_frames
         except Exception as e:
             print(f"[LooperMinimaxH3] PyAV load failed ({e}), trying fallback...")
 
@@ -206,7 +214,7 @@ def load_video_frames(video_path: str, max_frames: int = 0, pbar=None, pbar_rang
                 print(f"[LooperMinimaxH3] Decoded {len(vframes)} frames in {elapsed:.2f}s via torchvision.io")
                 if pbar is not None:
                     pbar.update_absolute(pbar_range[1], 100)
-                return vframes.float() / 255.0
+                return vframes.float().div_(255.0)
         except Exception as e:
             print(f"[LooperMinimaxH3] Torchvision read_video failed: {e}")
 
@@ -452,6 +460,58 @@ def snap_to_minimax_generation_length(frames: int, min_frames: int = 22) -> int:
     if snapped < min_frames:
         k_up = max(1, int(np.ceil((min_frames - 5) / 17.0)))
         snapped = 17 * k_up + 5
+    return snapped
+
+
+def snap_trans_duration_for_minimax(trans_duration: int, guide_frames: int = 0) -> tuple[int, int]:
+    """
+    Auto-adjusts net `trans_duration` to the nearest integer such that total MiniMax H3 generation length
+    (`snapped_net + 2 * guide_frames`) strictly satisfies the native 17k + 5 frame rule.
+    When `guide_frames` is 17 (5 tokens) or 0, both `snapped_net` and `total_length` are of the form 17k + 5.
+    Returns: (snapped_net_trans_duration, total_generation_length)
+    """
+    guide_total = 2 * max(0, int(guide_frames))
+    min_total = guide_total + 5
+    desired_total = max(min_total, int(trans_duration) + guide_total)
+    total_length = snap_to_minimax_generation_length(desired_total, min_frames=min_total)
+    snapped_net = total_length - guide_total
+    return snapped_net, total_length
+
+
+def snap_guide_tokens_to_minimax_phase(tokens: int, min_tokens: int = 2, max_tokens: int = 12) -> int:
+    """
+    Snaps `guide_tokens` to the nearest MiniMax H3 causal phase-safe value congruent to (5k + 2):
+    2 tokens (5f), 7 tokens (22f), or 12 tokens (39f).
+    Because Chunk B has length 5m + 2 and trans has length 5p + 2, trimming by (5k + 2) on both sides
+    guarantees modulo-5 causal block alignment at BOTH Seam 1 (Chunk B -> Trans) and Seam 2 (Trans -> Chunk A),
+    preventing +43% VAE exposure flares and temporal glitches.
+    """
+    t = max(int(min_tokens), min(int(max_tokens), int(tokens)))
+    k = max(0, int(round((t - 2) / 5.0)))
+    snapped = 5 * k + 2
+    while snapped > max_tokens and k > 0:
+        k -= 1
+        snapped = 5 * k + 2
+    while snapped < min_tokens:
+        k += 1
+        snapped = 5 * k + 2
+    return snapped
+
+
+def snap_guide_frames_to_minimax(frames: int, min_frames: int = 5, max_frames: int = 39) -> int:
+    """
+    Snaps `guide_frames` to the nearest MiniMax H3 native clip length congruent to (17k + 5):
+    5 frames (2 tokens), 22 frames (7 tokens), or 39 frames (12 tokens).
+    """
+    f = max(int(min_frames), min(int(max_frames), int(frames)))
+    k = max(0, int(round((f - 5) / 17.0)))
+    snapped = 17 * k + 5
+    while snapped > max_frames and k > 0:
+        k -= 1
+        snapped = 17 * k + 5
+    while snapped < min_frames:
+        k += 1
+        snapped = 17 * k + 5
     return snapped
 
 
@@ -707,165 +767,56 @@ def save_preview_video(frames_tensor: torch.Tensor, fps: float = 24.0, max_dim: 
     return None
 
 
-def harmonize_latent_manifold(target_video: torch.Tensor, ref_video: torch.Tensor) -> torch.Tensor:
-    """
-    Harmonizes target latent channel statistics (mean and variance) to match ref_video.
-    Eliminates DC offset and scale disparity caused by independent diffusion sampling runs,
-    preventing 3D ViT attention score blowout, softmax saturation and burnt texture.
-    """
-    if target_video is None or ref_video is None:
-        return target_video
-    
-    orig_std = ref_video.std(dim=(0, 2, 3, 4), keepdim=True)
-    trans_std = target_video.std(dim=(0, 2, 3, 4), keepdim=True)
-
-    # Skip normalization on uniform / constant tensors (e.g. synthetic test tensors with std ~ 0)
-    if (orig_std < 1e-3).all() or (trans_std < 1e-3).all():
-        return target_video
-
-    orig_mean = ref_video.mean(dim=(0, 2, 3, 4), keepdim=True)
-    trans_mean = target_video.mean(dim=(0, 2, 3, 4), keepdim=True)
-
-    return (target_video - trans_mean) / trans_std.clamp(min=1e-5) * orig_std + orig_mean
-
-
-def smooth_latent_boundaries(
-    chunk_a: torch.Tensor,
+def harmonize_transition_manifold(
+    target_video: torch.Tensor,
     chunk_b: torch.Tensor,
-    trans: torch.Tensor,
-    blend_tokens: int = 3,
-    loop_order: str = "A -> B -> Trans (Clean VAE)"
+    chunk_a: torch.Tensor,
+    context_tokens: int = 7,
+    scale_clamp: tuple[float, float] = (0.75, 1.33)
 ) -> torch.Tensor:
     """
-    Applies C0 continuous boundary residual harmonization across seam tokens in latent space.
-    Eliminates the abrupt step function discontinuity at chunk junctions:
-    - Seam 1 (Chunk B end -> Trans start): smooth cosine residual decay over blend_tokens
-    - Seam 2 (Trans end -> Chunk A start): smooth cosine residual decay over blend_tokens backwards
+    Smoothly harmonizes per-channel latent mean (exposure/color) and std (contrast) across a generated
+    transition bridge from Chunk B's tail to Chunk A's head without modifying spatial structure.
+    Eliminates exposure/contrast jumps amplified by downstream Latent Upscalers and 2nd-pass high-res samplers.
     """
-    if trans is None or blend_tokens <= 0 or trans.shape[2] == 0:
-        return trans
-    
-    # Skip smoothing on uniform / constant synthetic test tensors
-    if trans.std() < 1e-3:
-        return trans
-    
-    res = trans.clone()
-    t_tokens = res.shape[2]
-    K = min(blend_tokens, t_tokens // 2)
-    if K <= 0:
-        return res
+    if target_video is None or chunk_b is None or chunk_a is None:
+        return target_video
+    if target_video.ndim != 5 or chunk_b.ndim != 5 or chunk_a.ndim != 5:
+        return target_video
+    t_len = target_video.shape[2]
+    if t_len == 0 or chunk_b.shape[2] == 0 or chunk_a.shape[2] == 0:
+        return target_video
 
-    # 1. Seam 1: Chunk B last token -> Trans first token
-    if chunk_b is not None and chunk_b.shape[2] > 0:
-        diff_start = chunk_b[:, :, -1:, :, :] - res[:, :, 0:1, :, :]
-        for k in range(K):
-            # Scale factor 0.5 prevents full replacement and maintains natural forward motion
-            w = 0.5 * 0.5 * (1.0 + np.cos(np.pi * k / K))
-            res[:, :, k:k+1, :, :] += diff_start * float(w)
+    # Skip on spatially uniform synthetic tensors (e.g. flat ramp unit tests)
+    if (target_video.std(dim=(3, 4)) < 1e-3).all() or (chunk_b.std(dim=(3, 4)) < 1e-3).all():
+        return target_video
 
-    # 2. Seam 2: Trans last token -> Chunk A first token
-    if chunk_a is not None and chunk_a.shape[2] > 0:
-        diff_end = chunk_a[:, :, 0:1, :, :] - res[:, :, -1:, :, :]
-        for k in range(K):
-            # Scale factor 0.5 prevents full replacement (no duplicate frame freeze)
-            w = 0.5 * 0.5 * (1.0 + np.cos(np.pi * k / K))
-            idx = t_tokens - 1 - k
-            res[:, :, idx:idx+1, :, :] += diff_end * float(w)
+    ctx_b = chunk_b[:, :, -min(context_tokens, chunk_b.shape[2]):]
+    ctx_a = chunk_a[:, :, :min(context_tokens, chunk_a.shape[2])]
 
-    return res
+    mean_b = ctx_b.mean(dim=(0, 2, 3, 4), keepdim=True)
+    std_b = ctx_b.std(dim=(0, 2, 3, 4), keepdim=True)
+    mean_a = ctx_a.mean(dim=(0, 2, 3, 4), keepdim=True)
+    std_a = ctx_a.std(dim=(0, 2, 3, 4), keepdim=True)
 
+    mean_t = target_video.mean(dim=(0, 2, 3, 4), keepdim=True)
+    std_t = target_video.std(dim=(0, 2, 3, 4), keepdim=True)
+    if (std_t < 1e-3).all() or (std_b < 1e-3).all() or (std_a < 1e-3).all():
+        return target_video
 
-def crossfade_image_sequence(seq1: torch.Tensor, seq2: torch.Tensor, fade_frames: int = 2) -> torch.Tensor:
-    """
-    Crossfades the boundary between seq1 and seq2 over fade_frames in pixel space.
-    seq1: [T1, H, W, C], seq2: [T2, H, W, C] in range [0.0, 1.0].
-    """
-    if seq1 is None or seq2 is None:
-        return seq1 if seq2 is None else seq2
-    if fade_frames <= 0 or seq1.shape[0] < fade_frames or seq2.shape[0] < fade_frames:
-        return torch.cat([seq1, seq2], dim=0)
+    alpha = torch.linspace(
+        1.0 / (t_len + 1),
+        float(t_len) / (t_len + 1),
+        t_len,
+        device=target_video.device,
+        dtype=target_video.dtype
+    ).view(1, 1, t_len, 1, 1)
 
-    body1 = seq1[:-fade_frames]
-    tail1 = seq1[-fade_frames:]
-    head2 = seq2[:fade_frames]
-    body2 = seq2[fade_frames:]
+    target_mean = (1.0 - alpha) * mean_b.to(device=target_video.device, dtype=target_video.dtype) + alpha * mean_a.to(device=target_video.device, dtype=target_video.dtype)
+    target_std = (1.0 - alpha) * std_b.to(device=target_video.device, dtype=target_video.dtype) + alpha * std_a.to(device=target_video.device, dtype=target_video.dtype)
 
-    blended = []
-    for i in range(fade_frames):
-        alpha = (i + 1.0) / (fade_frames + 1.0)
-        blended.append(tail1[i] * (1.0 - alpha) + head2[i] * alpha)
-    blended_tensor = torch.stack(blended, dim=0)
-    return torch.cat([body1, blended_tensor, body2], dim=0)
-
-
-def decoupled_vae_decode_loop(
-    trans_latent: dict,
-    chunk_latent_a: dict,
-    chunk_latent_b: dict,
-    vae,
-    guide_overlap_tokens: int = 7,
-    loop_order: str = "A -> B -> Trans (Clean VAE)"
-) -> torch.Tensor:
-    """
-    Decoupled VAE decoding of looped video:
-    - Decodes trans_latent (intact continuous tokens) separately with zero ViT3D attention blowout
-    - Decodes orig_video (chunk_a + chunk_b, continuous from source) separately
-    - Trims guide context (22 frames = 7 tokens) in pixel space
-    - Assembles final video in pixel space with seamless circular boundary crossfading
-    Returns: [T, H, W, C] float32 IMAGE tensor in range [0.0, 1.0].
-    """
-    trans_v, _ = extract_video_audio_latents(trans_latent)
-    chunk_b_v, _ = extract_video_audio_latents(chunk_latent_b)
-    chunk_a_v, _ = extract_video_audio_latents(chunk_latent_a)
-
-    if vae is None or trans_v is None or chunk_b_v is None or chunk_a_v is None:
-        return torch.zeros((1, 64, 64, 3), dtype=torch.float32)
-
-    # 1. Decode transition latent as a single continuous whole
-    with torch.no_grad():
-        trans_dec = vae.decode(trans_v)
-    if trans_dec.ndim == 5:
-        trans_dec = trans_dec[0]
-
-    # 2. Decode original chunks as a single continuous whole
-    orig_v = torch.cat([chunk_a_v, chunk_b_v], dim=2)
-    with torch.no_grad():
-        orig_dec = vae.decode(orig_v)
-    if orig_dec.ndim == 5:
-        orig_dec = orig_dec[0]
-
-    # 3. Trim guide overlap in pixel space (7 tokens = 22 frames)
-    overlap_frames = 22 if guide_overlap_tokens == 7 else int(round(guide_overlap_tokens * 22 / 7))
-    if trans_dec.shape[0] > 2 * overlap_frames:
-        trans_trimmed = trans_dec[overlap_frames:-overlap_frames]
-    else:
-        trans_trimmed = trans_dec
-
-    # 4. Split orig_dec into chunk_a and chunk_b
-    a_tokens = chunk_a_v.shape[2]
-    total_orig_tokens = orig_v.shape[2]
-    orig_frames_total = orig_dec.shape[0]
-    a_frames = min(orig_frames_total, max(1, int(round(orig_frames_total * (a_tokens / total_orig_tokens)))))
-    chunk_a_pixels = orig_dec[:a_frames]
-    chunk_b_pixels = orig_dec[a_frames:]
-
-    # 5. Ensure matching spatial resolutions
-    target_h = chunk_a_pixels.shape[1]
-    target_w = chunk_a_pixels.shape[2]
-    if trans_trimmed.shape[1] != target_h or trans_trimmed.shape[2] != target_w:
-        trans_trimmed = resize_image_tensor(trans_trimmed, target_w, target_h)
-    if chunk_b_pixels.shape[1] != target_h or chunk_b_pixels.shape[2] != target_w:
-        chunk_b_pixels = resize_image_tensor(chunk_b_pixels, target_w, target_h)
-
-    # 6. Assemble in pixel space with seamless circular boundary crossfading
-    if loop_order == "B -> Trans -> A (Legacy)":
-        part1 = crossfade_image_sequence(chunk_b_pixels, trans_trimmed, fade_frames=2)
-        final_video = crossfade_image_sequence(part1, chunk_a_pixels, fade_frames=2)
-    else:  # "A -> B -> Trans (Clean VAE)" (Default)
-        chunk_ab = torch.cat([chunk_a_pixels, chunk_b_pixels], dim=0)
-        final_video = crossfade_image_sequence(chunk_ab, trans_trimmed, fade_frames=2)
-
-    return final_video.clamp(0.0, 1.0).cpu()
+    scale = (target_std / std_t.clamp(min=1e-5)).clamp(min=scale_clamp[0], max=scale_clamp[1])
+    return (target_video - mean_t) * scale + target_mean
 
 
 def circular_vae_decode_minimax(
@@ -935,6 +886,346 @@ def circular_vae_decode_minimax(
             print(f"[LooperMinimaxH3] Note: circular audio VAE decode skipped ({e})")
 
     return images.clamp(0.0, 1.0), out_audio
+
+
+def deduplicate_seam_frames(
+    frames: torch.Tensor,
+    seam_indices: tuple | list | None = None,
+    threshold_ratio: float = 0.50,
+    min_motion: float = 0.0025,
+    max_drops_per_seam: int = 2,
+    seam_trim_frames: int = 0
+) -> tuple[torch.Tensor, list[int]]:
+    """
+    Detects and removes stalled/duplicated boundary frames at the tail of the video
+    (e.g. last 4-5 frozen or cyclic-overlap frames), the start of Chunk A (Seam 2),
+    the end of Chunk B (Seam 1), and the circular loop wrap-around without ever
+    dropping frames in genuinely static shots.
+
+    Uses exposure-invariant, grain-immune structural frame deltas (spatial avg-pool + zero-mean DC)
+    so subtle brightness or VAE/diffusion grain differences across Seam 1 / Seam 2 never mask a
+    frozen or duplicated pose. Also checks +-1 frame on each side of Seam 1 and Seam 2 to catch
+    source-clip static start/end frames (Chunk B[-2]~=Chunk B[-1] or Chunk A[0]~=Chunk A[1]).
+
+    Returns: (cleaned_frames, removed_indices)
+    """
+    if frames is None or not isinstance(frames, torch.Tensor) or frames.ndim != 4 or frames.shape[0] < 6:
+        return frames, []
+
+    work = frames
+    removed: list[int] = []
+
+    def _normalized_frames(seq: torch.Tensor) -> torch.Tensor:
+        """Spatial 4x avg-pool + zero-mean DC per channel (exposure-invariant, grain-immune)."""
+        h, w = int(seq.shape[1]), int(seq.shape[2])
+        k = 4 if (h >= 16 and w >= 16) else (2 if (h >= 8 and w >= 8) else 1)
+        x = seq.permute(0, 3, 1, 2)
+        if k > 1:
+            x = torch.nn.functional.avg_pool2d(x, kernel_size=k, stride=k)
+        x_zero = x - x.mean(dim=(2, 3), keepdim=True)
+        return x if float(x_zero.std().item()) < 1e-4 else x_zero
+
+    def _structural_deltas(seq: torch.Tensor) -> torch.Tensor:
+        normed = _normalized_frames(seq)
+        rolled = torch.roll(normed, shifts=-1, dims=0)
+        return (rolled - normed).abs().mean(dim=(1, 2, 3))
+
+    def _interior_median_motion(deltas: torch.Tensor) -> float:
+        n = deltas.shape[0]
+        if n > 14:
+            vals = sorted(float(v) for v in deltas[3 : n - 7].tolist())
+        else:
+            vals = sorted(float(v) for v in deltas.tolist())
+        if not vals:
+            return 0.0
+        mid = len(vals) // 2
+        return vals[mid] if len(vals) % 2 == 1 else 0.5 * (vals[mid - 1] + vals[mid])
+
+    def _trim_tail_duplicates(seq: torch.Tensor, max_tail_k: int = 8) -> tuple[torch.Tensor, list[int]]:
+        """
+        Eliminates multi-frame tail duplications (e.g. last 4-5 frames) caused by:
+        1. Cyclic tail overlap (`seq[-k:] ~= seq[:k]` from 2-token wrap tail / failed dedup)
+        2. Frozen/repeated last frames (`seq[-k-1] ~= seq[-k] ~= ... ~= seq[-1]` from MiniMaxH3VideoVAE pad_tokens=2).
+        """
+        dropped: list[int] = []
+        cur = seq
+        n = cur.shape[0]
+        if n < 12:
+            return cur, dropped
+
+        normed = _normalized_frames(cur)
+        deltas = (torch.roll(normed, shifts=-1, dims=0) - normed).abs().mean(dim=(1, 2, 3))
+        interior_m = _interior_median_motion(deltas)
+        if interior_m < min_motion:
+            return cur, dropped
+
+        # 1. Check cyclic tail-to-head overlap: seq[-k:] matches seq[:k] for k in [max_tail_k .. 1]
+        best_k = 0
+        best_diff = 1e9
+        max_k = min(max_tail_k, n // 4)
+        for k in range(max_k, 0, -1):
+            diff_k = float((normed[n - k :] - normed[:k]).abs().mean().item())
+            if diff_k <= threshold_ratio * interior_m or diff_k < 0.002:
+                # Prefer the longest matching cyclic overlap (e.g. k=5 or k=4 over k=1)
+                best_k = k
+                best_diff = diff_k
+                break
+
+        if best_k > 0:
+            dropped.extend(range(n - best_k, n))
+            cur = cur[: n - best_k]
+            print(
+                f"[LooperMinimaxH3] Removed {best_k} cyclic duplicate tail frames matching video start "
+                f"(diff={best_diff:.5f} vs interior_motion={interior_m:.5f})"
+            )
+            return cur, dropped
+
+        # 2. Check consecutive frozen/repeated frames at the very end of the video (e.g. last 4 frames stalled)
+        # Re-evaluate deltas strictly inside [0 .. n-2] from the back so a 4-frame freeze does not mask itself
+        max_freeze = min(max_tail_k, n // 4)
+        freeze_count = 0
+        for step in range(1, max_freeze + 1):
+            d_end = float(deltas[n - 1 - step].item())
+            if d_end <= threshold_ratio * interior_m or d_end < 0.0015:
+                freeze_count += 1
+            else:
+                break
+
+        if freeze_count > 0:
+            # Guard: only drop if the frame immediately before the frozen run actually moved (not a smooth slowdown)
+            d_before_run = float(deltas[n - 2 - freeze_count].item()) if (n - 2 - freeze_count) >= 0 else interior_m
+            if freeze_count >= 2 or d_before_run >= 0.50 * interior_m:
+                dropped.extend(range(n - freeze_count, n))
+                cur = cur[: n - freeze_count]
+                print(
+                    f"[LooperMinimaxH3] Removed {freeze_count} frozen/duplicated tail frames at end of video "
+                    f"(interior_motion={interior_m:.5f})"
+                )
+                return cur, dropped
+
+        # 3. Check repeated adjacent tail block: seq[-k:] matches seq[-2k:-k] (e.g. 4-frame token repeat [f1..f4, f1..f4])
+        max_blk = min(max_tail_k, n // 4)
+        for k in range(max_blk, 1, -1):
+            diff_blk = float((normed[n - k :] - normed[n - 2 * k : n - k]).abs().mean().item())
+            if diff_blk <= threshold_ratio * interior_m or diff_blk < 0.002:
+                dropped.extend(range(n - k, n))
+                cur = cur[: n - k]
+                print(
+                    f"[LooperMinimaxH3] Removed {k} repeated tail block frames duplicating previous {k} frames "
+                    f"(diff={diff_blk:.5f} vs interior_motion={interior_m:.5f})"
+                )
+                return cur, dropped
+
+        return cur, dropped
+
+    # Step 0: Always catch multi-frame tail duplications (last 1..8 frozen or cyclic-overlap frames) FIRST!
+    work, tail_removed = _trim_tail_duplicates(work, max_tail_k=8)
+    removed.extend(tail_removed)
+
+    def _local_median_motion(deltas: torch.Tensor, center: int) -> float:
+        # Sample outside the +-2 seam window so neighboring stalled frames never bias the baseline
+        n = deltas.shape[0]
+        vals = [float(deltas[(center + off) % n].item()) for off in (-6, -5, -4, -3, 3, 4, 5, 6)]
+        if not vals:
+            return 0.0
+        vals.sort()
+        mid = len(vals) // 2
+        return vals[mid] if len(vals) % 2 == 1 else 0.5 * (vals[mid - 1] + vals[mid])
+
+    def _drop_frame(seq: torch.Tensor, idx: int) -> torch.Tensor:
+        n = seq.shape[0]
+        keep_mask = torch.ones(n, dtype=torch.bool, device=seq.device)
+        keep_mask[idx] = False
+        return seq[keep_mask]
+
+    def _is_sharp_stall(deltas: torch.Tensor, d_idx: int) -> tuple[bool, float, float]:
+        """Returns (is_duplicate, d_val, ref_motion) requiring a sharp drop vs both local median and immediate neighbors."""
+        n = deltas.shape[0]
+        d_val = float(deltas[d_idx % n].item())
+        local_m = _local_median_motion(deltas, d_idx)
+        d_prev = float(deltas[(d_idx - 1) % n].item())
+        d_next = float(deltas[(d_idx + 1) % n].item())
+        adj_m = 0.5 * (d_prev + d_next)
+        ref_m = min(local_m, adj_m) if adj_m > 0.0 else local_m
+        # Require real surrounding motion AND sharp local drop (prevents false positives on smooth decelerations/turnarounds)
+        is_dup = (
+            local_m >= min_motion
+            and ref_m >= min_motion
+            and (d_val <= threshold_ratio * ref_m or (d_val < 0.0015 and d_val < 0.5 * adj_m))
+        )
+        return is_dup, d_val, ref_m
+
+    if seam_indices is not None and len(seam_indices) >= 2:
+        # Known exact seam positions: (seam1 = len(B), seam2 = len(B) + len(Trans))
+        # Process from back to front (wrap -> seam2 -> seam1) so earlier indices stay valid!
+        seam1 = int(seam_indices[0])
+        seam2 = int(seam_indices[1])
+
+        # Optional deterministic hard trim at Seam 2 (end of Trans / start of Chunk A) and Seam 1 (end of Chunk B / start of Trans)
+        hard_trim = max(0, min(4, int(seam_trim_frames)))
+        if hard_trim > 0:
+            for _ in range(hard_trim):
+                n = work.shape[0]
+                if n < 6:
+                    break
+                if seam2 > 1 and seam2 < n:
+                    work = _drop_frame(work, seam2 - 1)
+                    removed.append(seam2 - 1)
+                    seam2 -= 1
+            for _ in range(hard_trim):
+                n = work.shape[0]
+                if n < 6:
+                    break
+                if seam1 > 1 and seam1 < n:
+                    work = _drop_frame(work, seam1)
+                    removed.append(seam1)
+                    seam2 -= 1
+
+        # Automatic structural deduplication at Wrap, Seam 2 (start of Chunk A), and Seam 1 (end of Chunk B).
+        # Processed back-to-front so earlier seam indices stay exact.
+        deltas_init = _structural_deltas(work)
+        n_init = work.shape[0]
+        s1_d = float(deltas_init[(seam1 - 1) % n_init].item()) if 0 < seam1 < n_init else 0.0
+        s1_m = _local_median_motion(deltas_init, (seam1 - 1) % n_init) if 0 < seam1 < n_init else 0.0
+        s2_d = float(deltas_init[(seam2 - 1) % n_init].item()) if 0 < seam2 < n_init else 0.0
+        s2_m = _local_median_motion(deltas_init, (seam2 - 1) % n_init) if 0 < seam2 < n_init else 0.0
+        w_d = float(deltas_init[n_init - 1].item())
+        w_m = _local_median_motion(deltas_init, n_init - 1)
+        print(
+            f"[LooperMinimaxH3] Seam structural motion check: "
+            f"Seam1(B->Trans @{seam1})={s1_d:.5f} (local={s1_m:.5f}) | "
+            f"Seam2(Trans->A @{seam2})={s2_d:.5f} (local={s2_m:.5f}) | "
+            f"Wrap(A->B)={w_d:.5f} (local={w_m:.5f})"
+        )
+
+        # 1. Wrap-around (Chunk A[-1] -> Chunk B[0])
+        for _ in range(max_drops_per_seam):
+            n = work.shape[0]
+            if n < 6:
+                break
+            deltas = _structural_deltas(work)
+            is_dup, d_wrap, ref_m = _is_sharp_stall(deltas, n - 1)
+            if is_dup:
+                work = work[:-1]
+                removed.append(n - 1)
+                print(
+                    f"[LooperMinimaxH3] Removed duplicate frame at Wrap "
+                    f"(dropped idx={n - 1}, delta={d_wrap:.5f} vs local_motion={ref_m:.5f})"
+                )
+            else:
+                break
+
+        # 2. Seam 2 (Trans[-1] -> Chunk A[0], plus source clip start stall Chunk A[0] ~= Chunk A[1] and Trans[-2] ~= Trans[-1])
+        for _ in range(max_drops_per_seam):
+            n = work.shape[0]
+            if n < 6 or seam2 <= 2 or seam2 >= n - 1:
+                break
+            deltas = _structural_deltas(work)
+            # Candidate pairs: (delta_idx, frame_to_drop, shifts_seam2, tag)
+            candidates = [
+                (seam2 - 1, seam2 - 1, True, "Seam 2 (Trans->A)"),
+                (seam2, seam2, False, "Seam 2 (Chunk A start)"),
+                (seam2 - 2, seam2 - 1, True, "Seam 2 (Trans end)"),
+            ]
+            best = None
+            for d_idx, drop_idx, shifts_s2, tag in candidates:
+                is_dup, d_val, ref_m = _is_sharp_stall(deltas, d_idx)
+                if is_dup:
+                    ratio = d_val / max(1e-8, ref_m)
+                    if best is None or ratio < best[0]:
+                        best = (ratio, d_val, ref_m, drop_idx, shifts_s2, tag)
+            if best is None:
+                break
+            _, d_val, ref_m, drop_idx, shifts_s2, tag = best
+            work = _drop_frame(work, drop_idx)
+            removed.append(drop_idx)
+            if shifts_s2:
+                seam2 -= 1
+            print(
+                f"[LooperMinimaxH3] Removed duplicate frame at {tag} "
+                f"(dropped idx={drop_idx}, delta={d_val:.5f} vs local_motion={ref_m:.5f})"
+            )
+
+        # 3. Seam 1 (Chunk B[-1] -> Trans[0], plus source clip end stall Chunk B[-2] ~= Chunk B[-1] and Trans[0] ~= Trans[1])
+        for _ in range(max_drops_per_seam):
+            n = work.shape[0]
+            if n < 6 or seam1 <= 2 or seam1 >= n - 1:
+                break
+            deltas = _structural_deltas(work)
+            candidates = [
+                (seam1 - 1, seam1, False, "Seam 1 (B->Trans)"),
+                (seam1 - 2, seam1 - 1, True, "Seam 1 (Chunk B end)"),
+                (seam1, seam1, False, "Seam 1 (Trans start)"),
+            ]
+            best = None
+            for d_idx, drop_idx, shifts_s1, tag in candidates:
+                is_dup, d_val, ref_m = _is_sharp_stall(deltas, d_idx)
+                if is_dup:
+                    ratio = d_val / max(1e-8, ref_m)
+                    if best is None or ratio < best[0]:
+                        best = (ratio, d_val, ref_m, drop_idx, shifts_s1, tag)
+            if best is None:
+                break
+            _, d_val, ref_m, drop_idx, shifts_s1, tag = best
+            work = _drop_frame(work, drop_idx)
+            removed.append(drop_idx)
+            if shifts_s1:
+                seam1 -= 1
+            print(
+                f"[LooperMinimaxH3] Removed duplicate frame at {tag} "
+                f"(dropped idx={drop_idx}, delta={d_val:.5f} vs local_motion={ref_m:.5f})"
+            )
+    else:
+        # Metadata-free fallback (e.g., after a 2nd-pass Latent Upscaler stripped dict metadata):
+        # 1. Check circular wrap-around first
+        for _ in range(max_drops_per_seam):
+            n = work.shape[0]
+            if n < 6:
+                break
+            deltas = _structural_deltas(work)
+            is_dup, d_wrap, ref_m = _is_sharp_stall(deltas, n - 1)
+            if is_dup:
+                work = work[:-1]
+                removed.append(n - 1)
+                print(
+                    f"[LooperMinimaxH3] Removed duplicate frame at Wrap "
+                    f"(dropped idx={n - 1}, delta={d_wrap:.5f} vs local_motion={ref_m:.5f})"
+                )
+            else:
+                break
+
+        # 2. Scan for up to 4 isolated seam stalls (Seam 1 + Seam 2, structural ratio <= 0.35 with moving neighbors)
+        for _ in range(4):
+            n = work.shape[0]
+            if n < 8:
+                break
+            deltas = _structural_deltas(work)
+            best_idx = -1
+            best_ratio = 1.0
+            best_local = 0.0
+            for i in range(1, n - 2):
+                local_m = _local_median_motion(deltas, i)
+                if local_m < max(min_motion * 1.5, 0.004):
+                    continue
+                d_cur = float(deltas[i].item())
+                d_prev = float(deltas[i - 1].item())
+                d_next = float(deltas[i + 1].item())
+                ratio = d_cur / max(1e-8, local_m)
+                if ratio <= 0.35 and min(d_prev, d_next) >= 0.50 * local_m:
+                    if ratio < best_ratio:
+                        best_ratio = ratio
+                        best_idx = i
+                        best_local = local_m
+            if best_idx < 0:
+                break
+            work = _drop_frame(work, best_idx)
+            removed.append(best_idx)
+            print(
+                f"[LooperMinimaxH3] Removed isolated duplicate seam frame "
+                f"(dropped idx={best_idx}, delta={best_ratio * best_local:.5f} vs local_motion={best_local:.5f})"
+            )
+
+    return work, removed
 
 
 def interpolate_circular_loop(

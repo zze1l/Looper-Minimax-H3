@@ -93,8 +93,8 @@ En **`Pre Looper`** y **`Pre Looper Latent`** encontrarás estos ajustes clave:
 * **`head_a` / `tail_b` / `seam_frame`**: Controles para recortar fotogramas del inicio (`head_a`), del final (`tail_b`) o elegir el fotograma exacto donde se parte el video (`seam_frame`, `0` = mitad exacta).
 * **`prompt_assist`** *(Por defecto: `True`)*: Formatea automáticamente tu prompt agregando `<Picture 1>`, indicaciones de movimiento continuo y etiquetas de sonido de MiniMax H3 para que el modelo obedezca mejor tu instrucción sin chocar entre el inicio y el final.
 * **`guide_tokens` / `guide_frames`** *(Por defecto: `5 tokens` / `22 frames`)*: Cantidad de contexto del video original que se inyecta a cada lado del puente. Un valor de `5` tokens deja más espacio libre en el centro para que la IA haga caso a tu prompt.
-* **`model` *(Opcional)* + `continuity_strength` + `pad_clips`**:
-  * Si conectas tu modelo en la entrada `model` y lo sacas por la salida `model` hacia el Sampler, puedes activar **`continuity_strength`** (ej. `0.25`) para forzar que los bordes del puente no cambien de luz ni color durante el muestreo (se libera suavemente al final gracias a `sigma_schedule`), o activar **`pad_clips`** (ej. `1`) para envolver el inicio con el final de forma periódica.
+* **`model` *(Opcional)* + `pad_clips`**:
+  * Si conectas tu modelo en la entrada `model` y lo sacas por la salida `model` hacia el Sampler, puedes activar **`pad_clips`** (ej. `1`) para inyectar 1 clip (17 frames) de contexto real normalizado de `Chunk B` a la izquierda y `Chunk A` a la derecha durante la difusión Flow Matching, aportando inercia real sin distorsionar el solver.
 
 En **`Post Looper Video`** y **`Post Looper Latent`**:
 

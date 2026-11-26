@@ -15,27 +15,155 @@ import { api } from "/scripts/api.js";
     }
 })();
 
+function minimaxTemporalToFrames(tokens) {
+    const n = Math.max(0, Math.floor(Number(tokens) || 0));
+    const pattern = [1, 4, 4, 4, 4];
+    let sum = 0;
+    for (let k = 0; k < n; k++) sum += pattern[k % 5];
+    return sum;
+}
+
+function snapTransDurationForMinimax(rawNet, guideFrames, prevNet) {
+    const g = Math.max(0, Math.floor(Number(guideFrames) || 0));
+    const guideTotal = 2 * g;
+    const minTotal = guideTotal + 5;
+    let desiredTotal = Math.max(minTotal, Math.round(Number(rawNet) || 0) + guideTotal);
+
+    if (typeof prevNet === "number" && !Number.isNaN(prevNet)) {
+        const delta = Math.round(Number(rawNet) || 0) - Math.round(prevNet);
+        if (delta === 1) {
+            const prevTotal = Math.max(minTotal, Math.round(prevNet) + guideTotal);
+            const kPrev = Math.max(1, Math.round((prevTotal - 5) / 17));
+            desiredTotal = 17 * (kPrev + 1) + 5;
+        } else if (delta === -1) {
+            const prevTotal = Math.max(minTotal, Math.round(prevNet) + guideTotal);
+            const kPrev = Math.max(1, Math.round((prevTotal - 5) / 17));
+            desiredTotal = Math.max(minTotal, 17 * Math.max(1, kPrev - 1) + 5);
+        }
+    }
+
+    let k = Math.max(1, Math.round((desiredTotal - 5) / 17));
+    let snappedTotal = 17 * k + 5;
+    if (snappedTotal < minTotal) {
+        k = Math.max(1, Math.ceil((minTotal - 5) / 17));
+        snappedTotal = 17 * k + 5;
+    }
+    const snappedNet = snappedTotal - guideTotal;
+    return { snappedNet, snappedTotal, k };
+}
+
+function setupTransDurationAutoSnap(node) {
+    const transWidget = node.widgets?.find(w => w.name === "trans_duration");
+    if (!transWidget) return;
+    if (node.__looperTransSnapInitialized) {
+        node.__looperApplyTransSnap?.(transWidget.value, false);
+        return;
+    }
+    node.__looperTransSnapInitialized = true;
+
+    const guideFramesWidget = node.widgets?.find(w => w.name === "guide_frames");
+    const guideTokensWidget = node.widgets?.find(w => w.name === "guide_tokens");
+    const guideModeWidget = node.widgets?.find(w => w.name === "guide_mode");
+
+    const getEffectiveGuideFrames = () => {
+        if (guideTokensWidget) {
+            const rawToks = Math.max(2, Math.floor(Number(guideTokensWidget.value) || 7));
+            // Snap guide_tokens to phase-safe 5k+2 (2, 7, 12) to prevent VAE exposure flare & glitches
+            const kTok = Math.max(0, Math.min(2, Math.round((rawToks - 2) / 5)));
+            const safeToks = 5 * kTok + 2;
+            if (guideTokensWidget.value !== safeToks) {
+                guideTokensWidget.value = safeToks;
+            }
+            return minimaxTemporalToFrames(safeToks);
+        }
+        if (guideFramesWidget) {
+            const rawF = Math.max(5, Math.min(39, Math.floor(Number(guideFramesWidget.value) || 22)));
+            const kF = Math.max(0, Math.min(2, Math.round((rawF - 5) / 17)));
+            const safeF = 17 * kF + 5;
+            if (guideFramesWidget.value !== safeF) {
+                guideFramesWidget.value = safeF;
+            }
+            return safeF;
+        }
+        return 22;
+    };
+
+    let isSnapping = false;
+    let lastSnappedNet = null;
+
+    const applySnap = (rawVal, useArrowStep) => {
+        if (isSnapping) return;
+        isSnapping = true;
+        try {
+            const guideF = getEffectiveGuideFrames();
+            const { snappedNet, snappedTotal, k } = snapTransDurationForMinimax(
+                rawVal,
+                guideF,
+                useArrowStep ? lastSnappedNet : null
+            );
+            lastSnappedNet = snappedNet;
+            if (transWidget.value !== snappedNet) {
+                transWidget.value = snappedNet;
+            }
+            if (transWidget.options) {
+                transWidget.options.tooltip = `Net: ${snappedNet}f | Total: ${snappedTotal}f (17*${k}+5, guides 2x${guideF}f)`;
+            }
+            node.setDirtyCanvas?.(true, true);
+        } finally {
+            isSnapping = false;
+        }
+    };
+
+    const origTransCb = transWidget.callback;
+    transWidget.callback = function (value) {
+        applySnap(value, true);
+        if (origTransCb) return origTransCb.call(this, transWidget.value);
+    };
+
+    for (const depWidget of [guideFramesWidget, guideTokensWidget, guideModeWidget]) {
+        if (!depWidget) continue;
+        const origDepCb = depWidget.callback;
+        depWidget.callback = function (value) {
+            const res = origDepCb ? origDepCb.apply(this, arguments) : undefined;
+            applySnap(transWidget.value, false);
+            return res;
+        };
+    }
+
+    // Initial snap alignment on node creation / workflow load
+    node.__looperApplyTransSnap = applySnap;
+    applySnap(transWidget.value, false);
+}
+
 app.registerExtension({
     name: "LooperMinimaxH3.PreLooper",
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
-        const supported = new Set([
+        const timelineSupported = new Set([
             "prelooperminimax", "prelooper", "prelooper_minimax",
             "prelooperlatentpreviewminimax", "prelooper_latent_preview"
         ]);
+        const transSnapSupported = new Set([
+            "prelooperminimax", "prelooper", "prelooper_minimax",
+            "prelooperlatentminimax", "prelooper_latent"
+        ]);
         const lowerName = (nodeData.name || "").toLowerCase();
-        if (!supported.has(lowerName)) return;
+        const hasTimeline = timelineSupported.has(lowerName);
+        const hasTransSnap = transSnapSupported.has(lowerName);
+        if (!hasTimeline && !hasTransSnap) return;
 
         const origNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
             const res = origNodeCreated ? origNodeCreated.apply(this, arguments) : undefined;
-            setupPreLooperUI(this);
+            if (hasTimeline) setupPreLooperUI(this);
+            if (hasTransSnap) setupTransDurationAutoSnap(this);
             return res;
         };
 
         const origConfigure = nodeType.prototype.onConfigure;
         nodeType.prototype.onConfigure = function () {
             const res = origConfigure ? origConfigure.apply(this, arguments) : undefined;
-            setupPreLooperUI(this);
+            if (hasTimeline) setupPreLooperUI(this);
+            if (hasTransSnap) setupTransDurationAutoSnap(this);
             return res;
         };
     }
@@ -505,10 +633,15 @@ function setupPreLooperUI(node) {
         segChunkA.style.left = "0%";
         segChunkA.style.width = `${chunkAPctOfActive}%`;
 
-        // 22f Guide A: locked to the beginning of Chunk A
-        const guideAPctOfActive = activeFrames > 0 ? Math.min(chunkAPctOfActive, (22 / activeFrames) * 100) : 0;
+        // 22f/5f/39f Guide A & B indicators reflect active guide_frames widget when present
+        const guideFramesWidgetRef = node.widgets?.find(w => w.name === "guide_frames");
+        const activeGuideF = guideFramesWidgetRef ? Math.max(5, Math.min(39, Number(guideFramesWidgetRef.value) || 22)) : 22;
+
+        // Guide A: locked to the beginning of Chunk A
+        const guideAPctOfActive = activeFrames > 0 ? Math.min(chunkAPctOfActive, (activeGuideF / activeFrames) * 100) : 0;
         guideA.style.left = "0%";
         guideA.style.width = `${guideAPctOfActive}%`;
+        guideA.title = `MiniMax H3 Guide A (${activeGuideF}f)`;
 
         // Movable Seam Marker right at junction (new video start)
         seamMarker.style.left = `${chunkAPctOfActive}%`;
@@ -520,10 +653,11 @@ function setupPreLooperUI(node) {
         segChunkB.style.left = `${chunkAPctOfActive}%`;
         segChunkB.style.width = `${chunkBPctOfActive}%`;
 
-        // 22f Guide B: locked to the end of Chunk B
-        const guideBPctOfActive = activeFrames > 0 ? Math.min(chunkBPctOfActive, (22 / activeFrames) * 100) : 0;
+        // Guide B: locked to the end of Chunk B
+        const guideBPctOfActive = activeFrames > 0 ? Math.min(chunkBPctOfActive, (activeGuideF / activeFrames) * 100) : 0;
         guideB.style.left = `${100 - guideBPctOfActive}%`;
         guideB.style.width = `${guideBPctOfActive}%`;
+        guideB.title = `MiniMax H3 Guide B (${activeGuideF}f)`;
 
         segTail.style.left = `${100 - tailPct}%`;
         segTail.style.width = `${tailPct}%`;
@@ -1076,14 +1210,19 @@ function setupPreLooperUI(node) {
     }
 
     let lastConnId = -1;
+    let lastConnLabel = "";
     function syncExternalConnectionUI() {
         const conn = getExternalVideoConnection();
         const currentConnId = conn ? conn.link.id : -1;
         if (conn) {
             const originTitle = conn.originNode?.title || conn.originNode?.type || "Load Video";
-            uploadStatus.innerHTML = `🔗 <strong style="color:#38bdf8;">${originTitle}</strong> <span style="font-size:10px; font-weight:bold; color:#10b981; background:rgba(16,185,129,0.15); border:1px solid #10b981; padding:1px 6px; border-radius:4px; margin-left:4px;">PRIORIDAD ACTIVA</span>`;
-            uploadBtn.style.opacity = "0.65";
-            uploadBtn.title = `Nodo '${originTitle}' enlazado. Tiene prioridad activa sobre la carga local por botón/selector.`;
+            const connLabel = `${currentConnId}:${originTitle}`;
+            if (connLabel !== lastConnLabel) {
+                lastConnLabel = connLabel;
+                uploadStatus.innerHTML = `🔗 <strong style="color:#38bdf8;">${originTitle}</strong> <span style="font-size:10px; font-weight:bold; color:#10b981; background:rgba(16,185,129,0.15); border:1px solid #10b981; padding:1px 6px; border-radius:4px; margin-left:4px;">PRIORIDAD ACTIVA</span>`;
+                uploadBtn.style.opacity = "0.65";
+                uploadBtn.title = `Nodo '${originTitle}' enlazado. Tiene prioridad activa sobre la carga local por botón/selector.`;
+            }
 
             // If the connected origin node (e.g. VHS_LoadVideo) has a video filename, preview it!
             if (conn.originNode && conn.originNode.widgets) {
@@ -1107,6 +1246,7 @@ function setupPreLooperUI(node) {
                 }
             }
         } else if (lastConnId !== -1) {
+            lastConnLabel = "";
             uploadBtn.style.opacity = "1.0";
             uploadBtn.title = "";
             if (videoWidget && videoWidget.value && videoWidget.value !== "none.mp4") {
@@ -1122,6 +1262,7 @@ function setupPreLooperUI(node) {
     const origOnConnectionsChange = node.onConnectionsChange;
     node.onConnectionsChange = function (type, index, isConnected, link_info, input_or_output) {
         const res = origOnConnectionsChange ? origOnConnectionsChange.apply(this, arguments) : undefined;
+        cleanupExtraWidgets();
         syncExternalConnectionUI();
         node.setDirtyCanvas(true, true);
         return res;
@@ -1130,17 +1271,19 @@ function setupPreLooperUI(node) {
     const origOnConfigure = node.onConfigure;
     node.onConfigure = function () {
         const res = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
+        cleanupExtraWidgets();
         setTimeout(syncExternalConnectionUI, 120);
         setTimeout(checkExistingVideoOutput, 180);
         return res;
     };
 
-    // 13. Lifecycle handling & cleanup
+    // 13. Lifecycle handling & cleanup (avoid 60fps DOM writes in onDrawBackground)
     const origDrawBg = node.onDrawBackground;
     node.onDrawBackground = function(ctx) {
-        node.imgs = undefined;
-        cleanupExtraWidgets();
-        syncExternalConnectionUI();
+        if (node.imgs) {
+            node.imgs = undefined;
+            cleanupExtraWidgets();
+        }
         if (origDrawBg) origDrawBg.apply(this, arguments);
     };
 

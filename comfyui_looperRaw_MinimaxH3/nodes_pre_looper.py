@@ -18,13 +18,14 @@ from .looper_utils import (
     load_video_frames,
     scale_image_to_total_pixels,
     extract_video_audio,
-    slice_audio,
-    snap_to_minimax_generation_length,
+    snap_trans_duration_for_minimax,
+    snap_guide_frames_to_minimax,
     minimax_frames_to_temporal,
     create_latent_dict
 )
 from .minimax_core import (
     apply_minimax_h3_guide,
+    apply_minimax_h3_first_last_guides,
     call_minimax_h3_reference,
     patch_minimax_h3_continuity
 )
@@ -69,7 +70,7 @@ class PreLooperMinimaxNode:
                 "vae": ("VAE",),
                 "prompt": ("STRING", {"multiline": True, "default": ""}),
                 "megapixels": ("FLOAT", {"default": 0.5, "min": 0.05, "max": 4.0, "step": 0.05}),
-                "trans_duration": ("INT", {"default": 50, "min": 5, "max": 1000, "step": 1}),
+                "trans_duration": ("INT", {"default": 46, "min": 5, "max": 1000, "step": 1, "tooltip": "Net transition frames (auto-snapped to nearest valid 17k+5 MiniMax H3 generation length)"}),
                 "head_a": ("INT", {"default": 0, "min": 0, "max": 10000, "step": 1}),
                 "tail_b": ("INT", {"default": 0, "min": 0, "max": 10000, "step": 1}),
                 "seam_frame": ("INT", {"default": 0, "min": 0, "max": 10000, "step": 1, "tooltip": "Frame where new video begins (cut between Chunk A and B). 0 = auto middle split"}),
@@ -79,13 +80,12 @@ class PreLooperMinimaxNode:
                 "load_audio": ("AUDIO", {"tooltip": "Audio opcional (AUDIO) desde un nodo Load Video externo. Tiene prioridad sobre el audio del archivo de video."}),
                 "video_info": ("VHS_VIDEOINFO", {"tooltip": "Metadatos opcionales desde VHS_LoadVideo (para FPS y duración precisa)."}),
                 "audio_vae": ("VAE",),
-                "model": ("MODEL", {"tooltip": "Optional MiniMax H3 Diffusion Model. Connect here to apply continuity patching / circular wrapping directly inside Pre Looper."}),
-                "prompt_assist": ("BOOLEAN", {"default": True, "tooltip": "Format prompt automatically with MiniMax H3 <Picture 1> anchor, continuous motion directive, and overall_soundscape"}),
-                "guide_frames": ("INT", {"default": 22, "min": 5, "max": 39, "step": 1, "tooltip": "Context guide frames per boundary (22 = 7 tokens standard, 17 = 5 tokens for greater prompt freedom and faster sampling)"}),
-                "continuity_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Integrated continuity patcher strength on `model` (0.0 = passthrough, 0.25-0.40 = active boundary lock)"}),
-                "pad_clips": ("INT", {"default": 0, "min": 0, "max": 4, "step": 1, "tooltip": "17-frame clips of circular wrapped context added on each side during diffusion (0 = disabled, 1 = circular wrap with fresh noise swap)"}),
-                "blend_tokens": ("INT", {"default": 2, "min": 0, "max": 7, "step": 1, "tooltip": "Cosine ramp blend tokens inside the context boundary when continuity_strength > 0"}),
-                "sigma_schedule": ("BOOLEAN", {"default": True, "tooltip": "Flow-Matching sigma schedule: anchors trajectory at high sigma and smoothly releases as sigma -> 0"}),
+                "model": ("MODEL", {"tooltip": "Optional MiniMax H3 Diffusion Model. Connect here to apply asymmetric bridge context padding / continuity patching directly inside Pre Looper."}),
+                "prompt_assist": ("BOOLEAN", {"default": True, "tooltip": "Format prompt automatically with MiniMax H3 <Picture 1> anchor, steady-pace motion directive, and overall_soundscape"}),
+                "dual_ref": ("BOOLEAN", {"default": False, "tooltip": "Optional dual reference (<Picture 1> + <Picture 2>). Keep False (recommended) to avoid two-shot camera cuts/shake while guides anchor start/end"}),
+                "guide_frames": ("INT", {"default": 22, "min": 5, "max": 39, "step": 1, "tooltip": "Context guide frames per boundary (22 = 7 tokens standard, 5 = 2 tokens minimal)"}),
+                "pad_clips": ("INT", {"default": 0, "min": 0, "max": 4, "step": 1, "tooltip": "17-frame clips of asymmetric real Chunk B/A context added on each side during diffusion with Flow-Matching noise (0 = disabled, 1 = recommended with model connected)"}),
+                "mode_reference": (["first_last_reference", "add_guide_first_last", "both"], {"default": "first_last_reference", "tooltip": "Transition boundary conditioning: first_last_reference (R2V ref_images only), add_guide_first_last (single-frame AddGuide on first & last transition frames without ref_images), or both (ref_images + first/last transition AddGuide)"}),
             }
         }
 
@@ -99,8 +99,8 @@ class PreLooperMinimaxNode:
                 seam_frame: int = 0, audio_vae=None, model=None,
                 load_video=None, load_audio=None, video_info=None,
                 prompt_assist: bool = True, guide_frames: int = 22,
-                continuity_strength: float = 0.0, pad_clips: int = 0,
-                blend_tokens: int = 2, sigma_schedule: bool = True, **kwargs):
+                pad_clips: int = 0, dual_ref: bool = False,
+                mode_reference: str = "first_last_reference", **kwargs):
         
         # Support input slot aliases
         if load_video is None:
@@ -203,10 +203,14 @@ class PreLooperMinimaxNode:
                 f"Adjust head_a or tail_b."
             )
 
-        # 3. First step: Scale to total megapixels using Lanczos, divisible by 32
+        # 3. Trim head and tail BEFORE spatial scaling so discarded frames never consume RAM/CPU/GPU
+        end_idx = total_frames - tail_b
+        raw_active = raw_frames[head_a:end_idx]
+
+        # 4. Scale only the active window to target megapixels using Lanczos, divisible by 32
         t_scale = time.perf_counter()
-        frames, target_w, target_h = scale_image_to_total_pixels(
-            raw_frames,
+        active_segment, target_w, target_h = scale_image_to_total_pixels(
+            raw_active,
             megapixels=megapixels,
             upscale_method="lanczos",
             divisible_by=32,
@@ -217,9 +221,6 @@ class PreLooperMinimaxNode:
         if pbar is not None:
             pbar.update_absolute(70, 100)
 
-        # 4. Trim head and tail (Active body segment)
-        end_idx = total_frames - tail_b
-        active_segment = frames[head_a:end_idx]
         active_length = active_segment.shape[0]
 
         # 5. Split active segment into chunk_a and chunk_b
@@ -256,6 +257,14 @@ class PreLooperMinimaxNode:
         if pbar is not None:
             pbar.update_absolute(75, 100)
 
+        # Snap guide_frames to native MiniMax H3 17k+5 lengths (5, 22, or 39 frames)
+        max_avail_gf = min(39, chunk_a.shape[0], chunk_b.shape[0])
+        eff_guide_f = snap_guide_frames_to_minimax(guide_frames, min_frames=5, max_frames=max_avail_gf)
+        if eff_guide_f != int(guide_frames):
+            print(
+                f"[LooperMinimaxH3] Snapped guide_frames from {guide_frames}f to native MiniMax H3 {eff_guide_f}f (17k+5)."
+            )
+
         # 6. Extract audio slices and guide frames matching video operations 1:1
         t_audio = time.perf_counter()
 
@@ -286,7 +295,6 @@ class PreLooperMinimaxNode:
                 "sample_rate": sr
             }
 
-            eff_guide_f = max(5, min(int(guide_frames), chunk_a.shape[0], chunk_b.shape[0]))
             guide_a_end_samp = min(total_samples, int(round((head_a + eff_guide_f) * sr / fps)))
             guide_b_start_samp = max(0, int(round((end_idx - eff_guide_f) * sr / fps)))
 
@@ -304,27 +312,36 @@ class PreLooperMinimaxNode:
         out_audio_b = chunk_audio_b if chunk_audio_b is not None else empty_audio
         elapsed_audio = time.perf_counter() - t_audio
 
-        eff_guide_f = max(5, min(int(guide_frames), chunk_a.shape[0], chunk_b.shape[0]))
         guide_frames_a = chunk_a[:eff_guide_f]
         guide_frames_b = chunk_b[-eff_guide_f:]
 
         # Reference images for Qwen vision tokenizer:
         # The transition originates at the end of Chunk B and arrives at the start of Chunk A:
         # image_0 (<Picture 1>): last frame of Chunk B context (origin of transition, anchors frame_idx = 0)
-        image_0 = guide_frames_b[-1:]
+        image_0 = chunk_b[-1:]
 
         # image_1 (<Picture 2>): first frame of Chunk A context (destination of transition)
-        image_1 = guide_frames_a[0:1]
+        image_1 = chunk_a[0:1]
 
-        # 7. Total generation length snapped to native MiniMax H3 17k + 5 boundary
-        duration_length = snap_to_minimax_generation_length(
-            trans_duration + 2 * eff_guide_f,
-            min_frames=2 * eff_guide_f + 5
-        )
+        # 7. Auto-snap net trans_duration so total generation length strictly satisfies MiniMax H3 17k + 5
+        snapped_net_trans, duration_length = snap_trans_duration_for_minimax(trans_duration, eff_guide_f)
+        if snapped_net_trans != int(trans_duration):
+            print(
+                f"[LooperMinimaxH3] Auto-snapped trans_duration: {trans_duration}f -> {snapped_net_trans}f net "
+                f"(total={duration_length}f = 17*{(duration_length - 5) // 17}+5, guides=2x{eff_guide_f}f)"
+            )
 
-        # 8. Directly execute MiniMaxH3ReferenceToVideo to generate base conditioning & latent
+        # 8. Resolve mode_reference and execute MiniMaxH3ReferenceToVideo for base conditioning & latent
         if pbar is not None:
             pbar.update_absolute(80, 100)
+
+        raw_ref_mode = kwargs.get("reference_mode", mode_reference)
+        ref_mode_norm = raw_ref_mode.strip().lower() if isinstance(raw_ref_mode, str) and raw_ref_mode.strip() else "first_last_reference"
+        if ref_mode_norm not in ("first_last_reference", "add_guide_first_last", "both"):
+            ref_mode_norm = "first_last_reference"
+        use_ref_images = ref_mode_norm in ("first_last_reference", "both")
+        use_first_last_add_guide = ref_mode_norm in ("add_guide_first_last", "both")
+        effective_dual_ref = bool(dual_ref or (ref_mode_norm == "both"))
 
         ref_audios = None
         if audio_vae is not None and guide_b_audio is not None and guide_b_audio["waveform"].shape[-1] > 0:
@@ -342,7 +359,9 @@ class PreLooperMinimaxNode:
             prompt=prompt,
             audio_vae=audio_vae,
             ref_audios=ref_audios,
-            auto_format_prompt=prompt_assist
+            auto_format_prompt=prompt_assist,
+            use_dual_ref=effective_dual_ref,
+            use_ref_images=use_ref_images
         )
         elapsed_ref = time.perf_counter() - t_ref
 
@@ -359,56 +378,62 @@ class PreLooperMinimaxNode:
             pbar.update_absolute(88, 100)
 
         # 9. Inject MiniMax H3 Guide frames & audio into the positive conditioning
-        positive = apply_minimax_h3_guide(
-            positive=positive,
-            latent=latent,
-            vae=vae,
-            image=guide_frames_a,
-            frame_idx=-eff_guide_f,
-            audio=guide_a_audio if audio_vae is not None else None,
-            audio_vae=audio_vae
-        )
-        positive = apply_minimax_h3_guide(
-            positive=positive,
-            latent=latent,
-            vae=vae,
-            image=guide_frames_b,
-            frame_idx=0,
-            audio=guide_b_audio if audio_vae is not None else None,
-            audio_vae=audio_vae
-        )
+        if eff_guide_f > 0:
+            positive = apply_minimax_h3_guide(
+                positive=positive,
+                latent=latent,
+                vae=vae,
+                image=guide_frames_a,
+                frame_idx=-eff_guide_f,
+                audio=guide_a_audio if audio_vae is not None else None,
+                audio_vae=audio_vae
+            )
+            positive = apply_minimax_h3_guide(
+                positive=positive,
+                latent=latent,
+                vae=vae,
+                image=guide_frames_b,
+                frame_idx=0,
+                audio=guide_b_audio if audio_vae is not None else None,
+                audio_vae=audio_vae
+            )
+        elif use_first_last_add_guide:
+            positive = apply_minimax_h3_first_last_guides(
+                positive=positive,
+                latent=latent,
+                vae=vae,
+                first_frame=image_0,
+                last_frame=image_1,
+                start_frame_idx=0,
+                end_frame_idx=-1
+            )
 
-        # 10. Integrated Continuity Patcher on optional `model` input
+        # 10. Asymmetric Bridge Context Padding on optional `model` input
         patched_model = None
         if model is not None:
-            k_tok = minimax_frames_to_temporal(eff_guide_f)
+            k_tok = minimax_frames_to_temporal(eff_guide_f) if eff_guide_f > 0 else 0
             guide_lat_b = None
             guide_lat_a = None
-            if continuity_strength > 0.0:
+            if pad_clips > 0:
                 try:
-                    if isinstance(positive, list) and len(positive) > 0 and isinstance(positive[0], (tuple, list)) and len(positive[0]) > 1:
-                        kfs = positive[0][1].get("minimax_keyframes", [])
-                        if len(kfs) >= 2 and "latent" in kfs[0] and "latent" in kfs[1]:
-                            guide_lat_a = create_latent_dict(kfs[0]["latent"], kfs[0].get("audio_latent"))
-                            guide_lat_b = create_latent_dict(kfs[1]["latent"], kfs[1].get("audio_latent"))
-                    if guide_lat_b is None or guide_lat_a is None:
-                        with torch.no_grad():
-                            enc_b = vae.encode(guide_frames_b)
-                            enc_a = vae.encode(guide_frames_a)
-                        guide_lat_b = create_latent_dict(enc_b)
-                        guide_lat_a = create_latent_dict(enc_a)
+                    ctx_frames = eff_guide_f + int(pad_clips) * 17
+                    b_ctx_f = min(chunk_b.shape[0], max(22, ctx_frames))
+                    a_ctx_f = min(chunk_a.shape[0], max(22, ctx_frames))
+                    with torch.no_grad():
+                        enc_b = vae.encode(chunk_b[-b_ctx_f:])
+                        enc_a = vae.encode(chunk_a[:a_ctx_f])
+                    guide_lat_b = create_latent_dict(enc_b)
+                    guide_lat_a = create_latent_dict(enc_a)
                 except Exception as e:
-                    print(f"[LooperMinimaxH3] Warning encoding guide latents for model patch: {e}")
+                    print(f"[LooperMinimaxH3] Warning encoding context latents for model patch: {e}")
 
             patched_model = patch_minimax_h3_continuity(
                 model=model,
                 chunk_latent_b=guide_lat_b,
                 chunk_latent_a=guide_lat_a,
-                k_tokens=k_tok,
-                blend_tokens=blend_tokens,
-                strength=continuity_strength,
                 pad_clips=pad_clips,
-                sigma_schedule=sigma_schedule
+                pad_mode="bridge_context",
+                guide_tokens=k_tok
             )
 
         if pbar is not None:
@@ -427,9 +452,9 @@ class PreLooperMinimaxNode:
         print(f"[LooperMinimaxH3]  - Chunk A: {chunk_a.shape[0]}f (Frames {head_a} .. {seam_frame - 1})")
         print(f"[LooperMinimaxH3]  - Middle Seam: Frame {seam_frame} (Exact Cut Junction)")
         print(f"[LooperMinimaxH3]  - Chunk B: {chunk_b.shape[0]}f (Frames {seam_frame} .. {end_idx - 1})")
-        print(f"[LooperMinimaxH3]  - MiniMax H3 Reference & Guides: {duration_length}f in {elapsed_ref:.2f}s")
+        print(f"[LooperMinimaxH3]  - Transition Span: {snapped_net_trans}f net + 2x{eff_guide_f}f guides = {duration_length}f (17*{(duration_length - 5) // 17}+5), mode_reference={ref_mode_norm}, dual_ref={dual_ref} in {elapsed_ref:.2f}s")
         if model is not None:
-            print(f"[LooperMinimaxH3]  - Integrated Model Patch: strength={continuity_strength:.2f}, pad_clips={pad_clips}, sigma_schedule={sigma_schedule}")
+            print(f"[LooperMinimaxH3]  - Integrated Model Patch: mode=bridge_context, pad_clips={pad_clips}")
         print(f"[LooperMinimaxH3]  - TOTAL PREPROCESS TIME: {t_total:.2f}s")
         print("=" * 65 + "\n")
 

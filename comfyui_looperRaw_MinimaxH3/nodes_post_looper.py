@@ -1,12 +1,12 @@
 import math
 import torch
-from .looper_utils import resize_image_tensor, slice_audio, concat_audio, interpolate_circular_loop
+from .looper_utils import resize_image_tensor, concat_audio, interpolate_circular_loop, deduplicate_seam_frames
 
 class PostLooperVideoMinimaxNode:
     """
     Post Looper Video node for MiniMax H3 (postlooper_video).
-    Trims the guide overlap (22 frames at start and 22 frames at end) of the generated transition video
-    and joins it in seamless circular order with chunk_b and chunk_a using PyTorch tensors.
+    Trims the guide overlap (matching Pre Looper's guide_frames, e.g. 22f / 5f / 39f at start and end)
+    of the generated transition video and joins it in seamless circular order with chunk_b and chunk_a.
     Also handles audio stitching circularly with smooth crossfades if audio inputs are connected,
     and supports optional circular loop frame interpolation (including last-to-first frame).
     """
@@ -23,8 +23,11 @@ class PostLooperVideoMinimaxNode:
                 "chunk_audio_b": ("AUDIO", {"tooltip": "Audio of Chunk B (output 'chunk_audio_b' from Pre Looper)"}),
                 "chunk_audio_a": ("AUDIO", {"tooltip": "Audio of Chunk A (output 'chunk_audio_a' from Pre Looper)"}),
                 "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.1, "tooltip": "Framerate for accurate audio trimming (default 24.0)"}),
-                "smooth_boundaries": ("BOOLEAN", {"default": True, "tooltip": "Harmonize boundary transition frames at Seam 1 and Seam 2 with zero-jerk velocity continuity"}),
+                "smooth_boundaries": ("BOOLEAN", {"default": True, "tooltip": "Align per-channel RGB exposure at Seam 1 and Seam 2 with vectorized cosine decay (zero spatial ghosting)"}),
                 "interpolate_multiplier": ("INT", {"default": 1, "min": 1, "max": 4, "step": 1, "tooltip": "Circular frame interpolation multiplier (1 = disabled/original FPS, 2 = 2x FPS including last-to-first loop closure)"}),
+                "guide_frames": ("INT", {"default": 22, "min": 0, "max": 39, "step": 1, "tooltip": "Guide frames trimmed from each end of trans_image (must match Pre Looper guide_frames: 22, 5, or 39)"}),
+                "dedup_seam_frames": ("BOOLEAN", {"default": True, "tooltip": "Automatically detect and remove duplicated/stalled frames at Seam 1 (end of Chunk B), Seam 2 (start of Chunk A), or loop wrap-around using exposure-invariant structural motion"}),
+                "seam_trim_frames": ("INT", {"default": 0, "min": 0, "max": 4, "step": 1, "tooltip": "Optional deterministic frame trim at both Seam 1 and Seam 2 (0 = auto-detect only, 1 = always trim 1 frame at end of B / start of A transition boundaries)"}),
             }
         }
 
@@ -36,7 +39,8 @@ class PostLooperVideoMinimaxNode:
     def process(self, trans_image: torch.Tensor, chunk_b: torch.Tensor, chunk_a: torch.Tensor,
                 trans_audio=None, chunk_audio_b=None, chunk_audio_a=None,
                 fps: float = 24.0, smooth_boundaries: bool = True,
-                interpolate_multiplier: int = 1, **kwargs):
+                interpolate_multiplier: int = 1, guide_frames: int = 22,
+                dedup_seam_frames: bool = True, seam_trim_frames: int = 0, **kwargs):
         
         # Support backwards-compatible input slot names
         if chunk_audio_b is None:
@@ -46,7 +50,7 @@ class PostLooperVideoMinimaxNode:
 
         # In MiniMax H3 (matching the reference workflow), loop order is circular B -> Trans -> A:
         # [chunk_b] -> [trimmed_trans] -> [chunk_a].
-        guide_overlap = kwargs.get("guide_overlap", 22)
+        guide_overlap = int(kwargs.get("guide_overlap", guide_frames))
         loop_order = kwargs.get("loop_order", "B -> Trans -> A (Recommended)")
 
         trans_total_frames = trans_image.shape[0]
@@ -99,22 +103,24 @@ class PostLooperVideoMinimaxNode:
         except Exception:
             pass
 
-        # 2b. Boundary velocity offset cancellation at Seam 1 (Chunk B -> Transition) and Seam 2 (Transition -> Chunk A):
-        # Eliminates the boundary reconstruction gap between original camera frames and the diffusion guide frames,
-        # providing 100% natural, continuous forward velocity into and out of the transition.
+        # 2b. Per-channel RGB DC exposure alignment at Seam 1 (Chunk B -> Transition) and Seam 2 (Transition -> Chunk A):
+        # Aligns color/brightness jump smoothly using vectorized cosine decay without injecting spatial pixel ghosting.
         if smooth_boundaries and trans_guide_b_last is not None and chunk_b.shape[0] > 0 and trans_trimmed.shape[0] > 0:
             if trans_image.std() > 1e-3 and chunk_b.std() > 1e-3:
-                E_seam1 = trans_guide_b_last - chunk_b[-1:]
-                K1 = min(5, max(1, trans_trimmed.shape[0] // 2))
-                for k in range(K1):
-                    w = 0.5 * (1.0 + math.cos(math.pi * k / K1))
-                    trans_trimmed[k:k+1] = (trans_trimmed[k:k+1] - E_seam1 * w).clamp(0.0, 1.0)
+                t_len = trans_trimmed.shape[0]
+                K1 = min(5, max(1, t_len // 2))
+                w1 = 0.5 * (1.0 + torch.cos(
+                    torch.arange(K1, device=trans_trimmed.device, dtype=trans_trimmed.dtype) * (math.pi / K1)
+                )).view(K1, 1, 1, 1)
+                e_seam1_dc = (trans_guide_b_last - chunk_b[-1:]).mean(dim=(1, 2), keepdim=True).clamp(-0.25, 0.25)
+                trans_trimmed[:K1] = (trans_trimmed[:K1] - e_seam1_dc * w1).clamp(0.0, 1.0)
+
                 if trans_guide_a_first is not None and chunk_a.shape[0] > 0 and chunk_a.std() > 1e-3:
-                    E_seam2 = trans_guide_a_first - chunk_a[0:1]
-                    for k in range(K1):
-                        w = 0.5 * (1.0 + math.cos(math.pi * k / K1))
-                        idx = trans_trimmed.shape[0] - 1 - k
-                        trans_trimmed[idx:idx+1] = (trans_trimmed[idx:idx+1] - E_seam2 * w).clamp(0.0, 1.0)
+                    w2 = 0.5 * (1.0 + torch.cos(
+                        torch.arange(K1 - 1, -1, -1, device=trans_trimmed.device, dtype=trans_trimmed.dtype) * (math.pi / K1)
+                    )).view(K1, 1, 1, 1)
+                    e_seam2_dc = (trans_guide_a_first - chunk_a[0:1]).mean(dim=(1, 2), keepdim=True).clamp(-0.25, 0.25)
+                    trans_trimmed[t_len - K1:] = (trans_trimmed[t_len - K1:] - e_seam2_dc * w2).clamp(0.0, 1.0)
 
         # Auto-detect if audio inputs were plugged inverted (A into B slot)
         if chunk_audio_b is not None and chunk_audio_a is not None:
@@ -135,8 +141,18 @@ class PostLooperVideoMinimaxNode:
         # 3. Concatenate video in circular seamless loop order:
         if "A -> B -> Trans" in loop_order:
             final_loop_video = torch.cat([chunk_a, chunk_b, trans_trimmed], dim=0)
+            seam_pair = (chunk_a.shape[0] + chunk_b.shape[0], final_loop_video.shape[0])
         else:
             final_loop_video = torch.cat([chunk_b, trans_trimmed, chunk_a], dim=0)
+            seam_pair = (chunk_b.shape[0], chunk_b.shape[0] + trans_trimmed.shape[0])
+
+        # 3a. Automatically drop any stalled/duplicated frame at Seam 1 (end of B), Seam 2 (start of A), or wrap-around
+        if dedup_seam_frames or int(seam_trim_frames) > 0:
+            final_loop_video, _ = deduplicate_seam_frames(
+                final_loop_video,
+                seam_indices=seam_pair,
+                seam_trim_frames=int(seam_trim_frames)
+            )
 
         # 3b. Optional Circular Frame Interpolation across the whole loop (including last-to-first frame)
         if interpolate_multiplier > 1:
