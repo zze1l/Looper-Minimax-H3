@@ -47,7 +47,7 @@ Usa esta opción cuando ya tienes un video guardado en tu computadora y quieres 
 ---
 
 ### Opción 2: Hacer Loop directamente desde un `LATENT` (Sin perder calidad)
-Usa esta opción cuando acabas de generar un video dentro de ComfyUI y todavía está en formato **`LATENT`**. Trabaja 100% en la memoria VRAM sin decodificar y volver a codificar el video completo, manteniendo la máxima calidad y velocidad. **Solo necesitas 2 o 3 nodos**:
+Usa esta opción cuando acabas de generar un video dentro de ComfyUI y todavía está en formato **`LATENT`**. Trabaja 100% en la memoria VRAM sin decodificar y volver a codificar el video completo, manteniendo la máxima calidad y velocidad. **Solo necesitas 3 nodos** (+ 1 preview opcional):
 
 ```
 [ In Latent  ] ──► [ Pre Looper Latent Preview (MiniMax H3) ] (Opcional: para ver y ajustar los cortes visualmente)
@@ -62,26 +62,31 @@ Usa esta opción cuando acabas de generar un video dentro de ComfyUI y todavía 
                                            ├──► chunk_latent_a ────────┐
                                            └──► chunk_latent_b ──┐     │
                                                                  ▼     ▼
-[ Sampler    ] ──► trans_latent ─────────────────────────► [ 2. Post Looper Latent (MiniMax H3) ] ──► [ VAEDecode ] ──► [ VHS_VideoCombine ]
+[ Sampler    ] ──► trans_latent ─────────────────────────► [ 2. Post Looper Latent (MiniMax H3) ]
+                                                                 │
+                                                                 ▼
+                                                           [ 3. Loop VAE Decode (MiniMax H3) ] ──► [ VHS_VideoCombine ]
 ```
 
 1. **`Pre Looper Latent Preview (MiniMax H3)` *(Opcional)***: Si quieres ver el video antes de cortarlo y mover las barras de recorte con el ratón, conéctalo antes del Pre Looper Latent.
-2. **`Pre Looper Latent (MiniMax H3)`**: Corta los tokens latentes directamente en VRAM, extrae únicamente el fotograma de referencia necesario (un 75% más rápido) e inyecta las guías de continuación nativas de MiniMax H3.
-3. **`Post Looper Latent (MiniMax H3)`**: Une los latentes en orden circular, corrige cualquier diferencia de brillo/color en las uniones y entrega un único `LATENT` para que hagas un solo `VAEDecode` al final.
+2. **`Pre Looper Latent (MiniMax H3)`**: Corta los tokens latentes directamente en VRAM, decodifica únicamente el mínimo necesario para la referencia (hasta ~85% menos trabajo de VAE) e inyecta las guías de continuación nativas de MiniMax H3.
+3. **`Post Looper Latent (MiniMax H3)`**: Une los latentes en orden circular (`Chunk B -> Trans -> Chunk A`), armoniza exposición/contraste por canal para compatibilidad con Latent Upscalers y entrega un único `LATENT` limpio.
+4. **`Loop VAE Decode (MiniMax H3)` *(Recomendado en lugar del `VAEDecode` estándar)***: Decodifica el loop completo con contexto circular (`pad_clips = 1`) para que `MiniMaxH3VideoVAE` opere con `pad_tokens = 0` — eliminando el destello causal del primer cuadro y la duplicación de los últimos 4 fotogramas que introduce el `VAEDecode` estándar sobre loops $5K + 0$ — y limpia automáticamente cualquier fotograma duplicado en las costuras.
 
 ---
 
-## Los 5 Nodos Incluidos
+## Los 6 Nodos Incluidos
 
-Al buscar en la categoría **`LooperMinimaxH3`** de ComfyUI encontrarás únicamente los 5 nodos esenciales:
+Al buscar en la categoría **`LooperMinimaxH3`** de ComfyUI encontrarás únicamente los 6 nodos esenciales:
 
 | Nodo | ¿Para qué flujo es? | Función principal |
 | :--- | :--- | :--- |
-| **1. Pre Looper (MiniMax H3)** | Video (MP4 / Imagen) | Carga el video con reproductor interactivo, reescala por bloques sin saturar la memoria, prepara el prompt, las guías y (opcionalmente) parchea el `model`. |
-| **2. Post Looper Video (MiniMax H3)** | Video (MP4 / Imagen) | Recorta el solapamiento de la transición, corrige saltos de color en ambas costuras, une el audio con micro-crossfade y arma el loop final. |
-| **3. Pre Looper Latent (MiniMax H3)** | Latent (VRAM) | Corta el `LATENT` sin pérdida de calidad, inyecta keyframes latentes en `positive` y parchea opcionalmente el `model`. |
-| **4. Post Looper Latent (MiniMax H3)** | Latent (VRAM) | Ensambla el loop completo en espacio latente (`chunk_latent_b + trans_latent + chunk_latent_a`) antes del `VAEDecode` final. |
+| **1. Pre Looper (MiniMax H3)** | Video (MP4 / Imagen) | Carga el video con reproductor interactivo, recorta antes de reescalar para ahorrar memoria, prepara el prompt, las guías (`mode_reference`) y parchea opcionalmente el `model`. |
+| **2. Post Looper Video (MiniMax H3)** | Video (MP4 / Imagen) | Recorta el solapamiento de la transición (`guide_frames`), corrige saltos de exposición en ambas costuras, elimina cuadros duplicados en costuras/cola, une el audio y permite interpolación circular. |
+| **3. Pre Looper Latent (MiniMax H3)** | Latent (VRAM) | Corta el `LATENT` sin pérdida de calidad con decodificación VAE mínima selectiva, inyecta keyframes latentes en `positive` y parchea opcionalmente el `model`. |
+| **4. Post Looper Latent (MiniMax H3)** | Latent (VRAM) | Ensambla el loop completo en espacio latente (`chunk_latent_b + trans_latent + chunk_latent_a`), armoniza el manifold de exposición/contraste y deduplica los tokens de extensión de Chunk A. |
 | **5. Pre Looper Latent Preview (MiniMax H3)** | Latent (VRAM) | Genera una vista previa ligera e interactiva para elegir visualmente dónde cortar (`head_a`, `tail_b`, `seam_frame`) cuando trabajas con latentes. |
+| **6. Loop VAE Decode (MiniMax H3)** | Latent (VRAM) | Decodificador VAE circular para loops MiniMax H3: envuelve contexto periódico (`pad_clips = 1`) para lograr `pad_tokens = 0` (cero cuadros repetidos al final y cero destello inicial) y aplica deduplicación estructural automática en las costuras. |
 
 ---
 
@@ -89,17 +94,26 @@ Al buscar en la categoría **`LooperMinimaxH3`** de ComfyUI encontrarás únicam
 
 En **`Pre Looper`** y **`Pre Looper Latent`** encontrarás estos ajustes clave:
 
-* **`trans_duration`** *(Por defecto: `56`)*: Cuántos fotogramas durará el puente generado por la IA. Se ajusta automáticamente a la regla matemática de MiniMax H3 ($17k + 5$ fotogramas, como `39`, `56`, `73`, `90`). Si tu prompt pide una acción compleja, súbelo a `73` o `90`.
+* **`trans_duration`** *(Por defecto: `46`–`56`)*: Cuántos fotogramas netos durará el puente generado por la IA. Se autoajusta para que la generación total (`trans_duration + 2 * guías`) cumpla estrictamente la regla nativa de MiniMax H3 ($17k + 5$ fotogramas). Ajusta este valor proporcionalmente al movimiento que falta por cubrir (si es muy largo para un movimiento corto, el modelo tiende a desacelerar).
 * **`head_a` / `tail_b` / `seam_frame`**: Controles para recortar fotogramas del inicio (`head_a`), del final (`tail_b`) o elegir el fotograma exacto donde se parte el video (`seam_frame`, `0` = mitad exacta).
-* **`prompt_assist`** *(Por defecto: `True`)*: Formatea automáticamente tu prompt agregando `<Picture 1>`, indicaciones de movimiento continuo y etiquetas de sonido de MiniMax H3 para que el modelo obedezca mejor tu instrucción sin chocar entre el inicio y el final.
-* **`guide_tokens` / `guide_frames`** *(Por defecto: `5 tokens` / `22 frames`)*: Cantidad de contexto del video original que se inyecta a cada lado del puente. Un valor de `5` tokens deja más espacio libre en el centro para que la IA haga caso a tu prompt.
+* **`guide_tokens` / `guide_frames`** *(Por defecto: `7 tokens` / `22 frames`)*: Cantidad de contexto del video original que se inyecta desde los bordes internos de `Chunk B` y `Chunk A`. Usa valores fase-seguros $5k+2$ (`2 tokens` = 5f, `7 tokens` = 22f, `12 tokens` = 39f). Para rotaciones o movimientos continuos se recomienda `7` (22f) para heredar bien la velocidad.
+* **`mode_reference`** *(Por defecto: `first_last_reference`)*:
+  * `first_last_reference`: Envía referencia visual (`<Picture 1>`, y `<Picture 2>` si activas `dual_ref`) junto con las guías de continuación.
+  * `add_guide_first_last`: Omite `ref_images` estáticas y confía al 100% en las guías temporales en movimiento (útil cuando una foto fija induce frenado en rotaciones).
+  * `both`: Activa referencia visual dual (`<Picture 1>` + `<Picture 2>`) junto con las guías temporales.
+* **`prompt_assist`** *(Por defecto: `True`)*: Formatea automáticamente tu prompt agregando `<Picture 1>` (cuando aplica), indicaciones de movimiento continuo a ritmo constante y etiquetas de sonido de MiniMax H3.
 * **`model` *(Opcional)* + `pad_clips`**:
-  * Si conectas tu modelo en la entrada `model` y lo sacas por la salida `model` hacia el Sampler, puedes activar **`pad_clips`** (ej. `1`) para inyectar 1 clip (17 frames) de contexto real normalizado de `Chunk B` a la izquierda y `Chunk A` a la derecha durante la difusión Flow Matching, aportando inercia real sin distorsionar el solver.
+  * Si conectas tu modelo en la entrada `model` y lo sacas por la salida `model` hacia el Sampler, puedes activar **`pad_clips = 1`** para inyectar 1 clip (17 frames) de contexto real asimétrico (`bridge_context`: `Chunk B` a la izquierda y `Chunk A` a la derecha) durante la difusión Flow Matching, aportando inercia extra (especialmente útil con guías cortas de `2` tokens).
 
-En **`Post Looper Video`** y **`Post Looper Latent`**:
+En **`Post Looper Video`**, **`Post Looper Latent`** y **`Loop VAE Decode (MiniMax H3)`**:
 
-* **`interpolate_multiplier`** *(En Post Looper Video: `1`, `2`, `4`)*: Permite duplicar o cuadruplicar la fluidez de fotogramas del loop completo (incluyendo el cierre entre el último y el primer fotograma).
-* **`circular_pad_clips`** *(En Post Looper Latent)*: Envuelve tokens latentes del final al principio antes de pasar por el `VAEDecode` para que el decodificador mantenga continuidad circular perfecta.
+* **`guide_tokens` / `guide_frames`** *(En Post Looper Latent / Video)*: Debe coincidir con el valor configurado en `Pre Looper` (`7` tokens / `22` frames por defecto, o `2` / `5` y `12` / `39`).
+* **`harmonize_manifold`** *(En Post Looper Latent, por defecto `True`)*: Interpola suavemente exposición y contraste por canal desde `Chunk B` hacia `Chunk A` sin alterar estructura espacial (ideal si pasas el loop por un Latent Upscaler / 2.º pase).
+* **`ensure_5k2_tail`** *(En Post Looper Latent, por defecto `False`)*: Mantenlo en `False` para loops seamless sin fotogramas repetidos; actívalo solo si un nodo externo posterior exige estrictamente longitud $5k + 2$ antes de decodificar con `Loop VAE Decode (MiniMax H3)`.
+* **`pad_clips`** *(En Loop VAE Decode, por defecto `1`)*: Envuelve 1 clip circular (17f al inicio y 22f al final) antes de `vae.decode()` y recorta al conteo exacto del loop, evitando el padding repetitivo de 4 frames del `VAEDecode` estándar.
+* **`dedup_seam_frames`** *(En Loop VAE Decode y Post Looper Video, por defecto `True`)*: Detecta y elimina automáticamente fotogramas congelados o duplicados en la cola del video, en `Seam 1` (final de `Chunk B`), `Seam 2` (inicio de `Chunk A`) y el cierre circular usando movimiento estructural invariante a exposición y grano.
+* **`seam_trim_frames`** *(En Loop VAE Decode y Post Looper Video, por defecto `0`)*: Recorte determinista opcional (`0`–`4` frames) en ambas fronteras de la transición (`0` = solo autodetección).
+* **`interpolate_multiplier`** *(En Post Looper Video: `1`, `2`, `4`)*: Duplica o cuadruplica los FPS del loop completo de forma circular (incluyendo el cierre del último al primer fotograma).
 
 ---
 
